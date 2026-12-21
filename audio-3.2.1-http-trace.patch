@@ -1,0 +1,152 @@
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -488,6 +488,74 @@
+ }
+ 
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++// Serial diagnostics for the radio's outgoing GET and incoming HTTP headers.
++static void traceHttpLine(const char* prefix, const char* line, size_t length) {
++    Serial.print(prefix);
++    const char* colon = static_cast<const char*>(memchr(line, ':', length));
++    if(colon) {
++        const size_t keyLength = colon - line;
++        for(const char* key : {"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie"}) {
++            if(strlen(key) == keyLength && !strncasecmp(line, key, keyLength)) {
++                Serial.write(reinterpret_cast<const uint8_t*>(line), keyLength);
++                Serial.println(": [redacted]");
++                return;
++            }
++        }
++    }
++    Serial.write(reinterpret_cast<const uint8_t*>(line), length);
++    Serial.println();
++}
++
++static void traceHttpRequest(WiFiClient& client, const char* request) {
++    Serial.print("HTTP peer ");
++    Serial.print(client.remoteIP());
++    Serial.print(':');
++    Serial.println(client.remotePort());
++    while(*request) {
++        size_t length = strcspn(request, "\r\n");
++        if(!length) break;
++        traceHttpLine("HTTP > ", request, length);
++        request += length;
++        if(*request == '\r') ++request;
++        if(*request == '\n') ++request;
++    }
++}
++
++// The decoder normally stops at an error status. Read a bounded diagnostic
++// preview before that connection is discarded, including delayed TCP data.
++static void traceHttpError(WiFiClient& client) {
++    char line[512];
++    size_t used = 0, total = 0, bodyBytes = 0;
++    bool headers = true, truncated = false;
++    const uint32_t start = millis();
++    while(total < 4096 && bodyBytes < 512 && millis() - start < 700) {
++        if(!client.available()) {
++            if(!client.connected()) break;
++            delay(1);
++            continue;
++        }
++        int c = client.read();
++        if(c < 0) continue;
++        ++total;
++        if(headers) {
++            if(c == '\r') continue;
++            if(c == '\n') {
++                if(used) traceHttpLine("HTTP < ", line, used);
++                else headers = false;
++                used = 0;
++                truncated = false;
++            } else if(used < sizeof(line)) line[used++] = char(c);
++            else truncated = true;
++        } else {
++            line[bodyBytes++] = (c == '\n' || c == '\r' || c == '\t' || c >= 32) ? char(c) : '.';
++        }
++    }
++    if(headers && used) traceHttpLine("HTTP < ", line, used);
++    if(bodyBytes) traceHttpLine("HTTP < body: ", line, bodyBytes);
++    if(truncated || headers || bodyBytes == 512 || total == 4096)
++        Serial.println("HTTP < preview limited");
++}
++
+ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) { // user and pwd for authentification only, can be empty
+ 
+     bool     res           = false; // return value
+@@ -590,6 +658,7 @@
+         m_lastHost = x_ps_strdup(c_host);
+         AUDIO_INFO("%s has been established in %lu ms, free Heap: %lu bytes", m_f_ssl ? "SSL" : "Connection", (long unsigned int)dt, (long unsigned int)ESP.getFreeHeap());
+         m_f_running = true;
++        traceHttpRequest(*_client, rqh);
+         _client->print(rqh);
+         if(endsWith(h_host, ".mp3" ))      m_expectedCodec  = CODEC_MP3;
+         if(endsWith(h_host, ".aac" ))      m_expectedCodec  = CODEC_AAC;
+@@ -699,6 +768,7 @@
+             return false;
+         }
+     }
++    traceHttpRequest(*_client, rqh);
+     _client->print(rqh);
+ 
+     if(     endsWith(extension, ".mp3"))       m_expectedCodec  = CODEC_MP3;
+@@ -803,6 +873,7 @@
+         stopSong();
+         return false;
+     }
++    traceHttpRequest(*_client, rqh);
+     _client->print(rqh);
+     if(endsWith(extension, ".mp3"))       m_expectedCodec  = CODEC_MP3;
+     if(endsWith(extension, ".aac"))       m_expectedCodec  = CODEC_AAC;
+@@ -2635,7 +2706,10 @@
+             AUDIO_INFO("url is a webpage!");
+             goto exit;
+         }
+-        if(strlen(pl) > 0) m_playlistContent.push_back(x_ps_strdup(pl));
++        if(*pl) {
++            traceHttpLine("HTTP < playlist: ", pl, strlen(pl));
++            m_playlistContent.push_back(x_ps_strdup(pl));
++        }
+         if(!m_f_psramFound && m_playlistContent.size() == 101) {
+             AUDIO_INFO("the number of lines in playlist > 100, for bigger playlist use PSRAM!");
+             break;
+@@ -3958,8 +4032,19 @@
+             m_f_timeout = true;
+             goto exit;
+         }
+-        while(_client->available()) {
+-            uint8_t b = _client->read();
++        while(true) {
++            if(!_client->available()) {
++                if(millis() - ctime > timeout) {
++                    m_f_timeout = true;
++                    Serial.println("HTTP < response header timeout");
++                    goto exit;
++                }
++                if(!_client->connected()) goto exit;
++                delay(1);
++                continue;
++            }
++            int b = _client->read();
++            if(b < 0) continue;
+             if(b == '\n') {
+                 if(!pos) { // empty line received, is the last line of this responseHeader
+                     if(ct_seen) goto lastToDo;
+@@ -3986,6 +4071,8 @@
+             continue;
+         }
+ 
++        rhl[pos] = 0;
++        traceHttpLine("HTTP < ", rhl, pos);
+         int16_t posColon = indexOf(rhl, ":", 0); // lowercase all letters up to the colon
+         if(posColon >= 0) {
+             for(int i = 0; i < posColon; i++) { rhl[i] = toLowerCase(rhl[i]); }
+@@ -4000,6 +4087,7 @@
+             int sc = atoi(statusCode);
+             if(sc > 310) { // e.g. HTTP/1.1 301 Moved Permanently
+                 if(audio_showstreamtitle) audio_showstreamtitle(rhl);
++                traceHttpError(*_client);
+                 goto exit;
+             }
+         }

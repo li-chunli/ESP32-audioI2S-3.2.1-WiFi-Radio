@@ -1,0 +1,235 @@
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -3439,123 +3439,109 @@
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ void Audio::processWebStreamTS() {
+-    uint32_t        availableBytes;     // available bytes in stream
+-    static bool     f_firstPacket;
+-    static bool     f_chunkFinished;
+-    static bool     f_nextRound;
+-    static uint32_t byteCounter;        // count received data
+-    static uint8_t  ts_packet[188];     // m3u8 transport stream is always 188 bytes long
+-    uint8_t         ts_packetStart = 0;
+-    uint8_t         ts_packetLength = 0;
+-    static uint8_t  ts_packetPtr = 0;
+-    const uint8_t   ts_packetsize = 188;
+-    static size_t   chunkSize = 0;
+-
+-    // first call, set some values to default ———————————————————————————————————
+-    if(m_f_firstCall) {   // runs only ont time per connection, prepare for start
++    constexpr size_t packetSize = 188;
++    constexpr size_t maxPayload = packetSize - 4;
++    constexpr unsigned packetsPerLoop = 24;
++    static uint8_t packet[packetSize];
++    static size_t packetBytes;
++    static size_t bodyBytes;
++    static size_t chunkRemaining;
++    static bool needChunkCRLF;
++    static bool firstPacket;
++    static bool segmentFinished;
++
++    if (m_dataMode != AUDIO_DATA) return;
++    if (m_f_firstCall) {
+         m_f_firstCall = false;
+         m_f_m3u8data = true;
+-        f_firstPacket = true;
+-        f_chunkFinished = false;
+-        f_nextRound = false;
+-        byteCounter = 0;
+-        chunkSize = 0;
++        firstPacket = true;
++        segmentFinished = false;
++        needChunkCRLF = false;
++        packetBytes = bodyBytes = chunkRemaining = 0;
+         m_t0 = millis();
+-        ts_packetPtr = 0;
+-    } //—————————————————————————————————————————————————————————————————————————
+-
+-    if(m_dataMode != AUDIO_DATA) return; // guard
+-
+-nextRound:
+-    availableBytes = _client->available();
+-    if(availableBytes) {
+-        /* If the m3u8 stream uses 'chunked data transfer' no content length is supplied. Then the chunk size determines the audio data to be processed.
+-           However, the chunk size in some streams is limited to 32768 bytes, although the chunk can be larger. Then the chunk size is
+-           calculated again. The data used to calculate (here readedBytes) the chunk size is not part of it.
+-        */
+-        uint8_t readedBytes = 0;
+-        uint32_t minAvBytes = 0;
+-        if(m_f_chunked && chunkSize == byteCounter) {chunkSize += readChunkSize(&readedBytes); goto exit;}
+-        if(chunkSize) minAvBytes = min3(availableBytes, ts_packetsize - ts_packetPtr, chunkSize - byteCounter);
+-        else          minAvBytes = min(availableBytes, (uint32_t)(ts_packetsize - ts_packetPtr));
+-
+-        int res = _client->read(ts_packet + ts_packetPtr, minAvBytes);
+-        if(res > 0) {
+-            ts_packetPtr += res;
+-            byteCounter += res;
+-            if(ts_packetPtr < ts_packetsize) return; // not enough data yet, the process must be repeated if the packet size (188 bytes) is not reached
+-            ts_packetPtr = 0;
+-            if(f_firstPacket) { // search for ID3 Header in the first packet
+-                f_firstPacket = false;
+-                uint8_t ID3_HeaderSize = process_m3u8_ID3_Header(ts_packet);
+-                if(ID3_HeaderSize > ts_packetsize) {
+-                    log_e("ID3 Header is too big");
++    }
++
++    for (unsigned i = 0; i < packetsPerLoop && !segmentFinished; ++i) {
++        const int available = _client->available();
++        if (available <= 0) {
++            if (!m_f_chunked && !m_contentlength && !_client->connected()) segmentFinished = true;
++            break;
++        }
++        // A TS packet can contain up to 184 bytes of elementary audio.
++        if (InBuff.freeSpace() < maxPayload) break;
++
++        if (m_f_chunked && !chunkRemaining) {
++            if (needChunkCRLF) {
++                if (available < 2) break;
++                if (_client->read() != '\r' || _client->read() != '\n') {
++                    AUDIO_INFO("Invalid HTTP chunk boundary in HLS TS");
+                     stopSong();
+                     return;
+                 }
+-                if(ID3_HeaderSize) {
+-                    memcpy(ts_packet, &ts_packet[ID3_HeaderSize], ts_packetsize - ID3_HeaderSize);
+-                    ts_packetPtr = ts_packetsize - ID3_HeaderSize;
+-                    return;
+-                }
+-            }
+-            ts_parsePacket(&ts_packet[0], &ts_packetStart, &ts_packetLength); // todo: check for errors
+-
+-            if(ts_packetLength) {
+-                size_t ws = InBuff.writeSpace();
+-                if(ws >= ts_packetLength) {
+-                    memcpy(InBuff.getWritePtr(), ts_packet + ts_packetStart, ts_packetLength);
+-                    InBuff.bytesWritten(ts_packetLength);
+-                    f_nextRound = true;
+-                }
+-                else {
+-                    memcpy(InBuff.getWritePtr(), ts_packet + ts_packetStart, ws);
+-                    InBuff.bytesWritten(ws);
+-                    memcpy(InBuff.getWritePtr(), &ts_packet[ws + ts_packetStart], ts_packetLength - ws);
+-                    InBuff.bytesWritten(ts_packetLength - ws);
+-                }
+-            }
+-            if (byteCounter == m_contentlength || byteCounter == chunkSize) {
+-                f_chunkFinished = true;
+-                f_nextRound = false;
+-                byteCounter = 0;
+-                int av = _client->available();
+-                if(av == 7) for(int i = 0; i < av; i++) _client->read(); // waste last chunksize: 0x0D 0x0A 0x30 0x0D 0x0A 0x0D 0x0A (==0, end of chunked data transfer)
+-            }
+-            if(m_contentlength && byteCounter > m_contentlength) {log_e("byteCounter overflow, byteCounter: %d, contentlength: %d", byteCounter, m_contentlength); return;}
+-            if(chunkSize       && byteCounter > chunkSize)       {log_e("byteCounter overflow, byteCounter: %d, chunkSize: %d",     byteCounter, chunkSize); return;}
+-        }
+-    }
+-    if(f_chunkFinished) {
+-        if(m_f_psramFound) {
+-            if(InBuff.bufferFilled() < 60000) {
+-                f_chunkFinished = false;
+-                m_f_continue = true;
+-            }
+-        }
+-        else {
+-            f_chunkFinished = false;
+-            m_f_continue = true;
+-        }
+-    }
+-
+-    // if the buffer is often almost empty issue a warning - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-    if(m_f_stream) {
+-        if(streamDetection(availableBytes)) goto exit;
+-    }
+-
+-    // buffer fill routine  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-    if(true) {                                                  // statement has no effect
+-        if(InBuff.bufferFilled() > 60000 && !m_f_stream) {     // waiting for buffer filled
+-            m_f_stream = true;                                  // ready to play the audio data
+-            uint16_t filltime = millis() - m_t0;
+-            AUDIO_INFO("stream ready");
+-            AUDIO_INFO("buffer filled in %d ms", filltime);
+-        }
+-    }
+-    if(f_nextRound){goto nextRound;}
+-exit:
+-    return;
++                needChunkCRLF = false;
++                if (!_client->available()) break;
++            }
++            uint8_t headerBytes = 0;
++            chunkRemaining = readChunkSize(&headerBytes);
++            if (!m_f_running) return;
++            if (!chunkRemaining) {
++                segmentFinished = true;
++                break;
++            }
++        }
++
++        size_t limit = min<size_t>(_client->available(), packetSize - packetBytes);
++        if (m_f_chunked) limit = min(limit, chunkRemaining);
++        else if (m_contentlength) limit = min<size_t>(limit, m_contentlength - bodyBytes);
++        const int received = limit ? _client->read(packet + packetBytes, limit) : 0;
++        if (received <= 0) break;
++        packetBytes += received;
++        bodyBytes += received;
++        if (m_f_chunked) {
++            chunkRemaining -= received;
++            needChunkCRLF = chunkRemaining == 0;
++        } else if (m_contentlength && bodyBytes == m_contentlength) {
++            segmentFinished = true;
++        }
++        if (packetBytes != packetSize) continue;
++
++        packetBytes = 0;
++        if (firstPacket) {
++            firstPacket = false;
++            const size_t id3Bytes = process_m3u8_ID3_Header(packet);
++            if (id3Bytes > packetSize) {
++                AUDIO_INFO("HLS TS ID3 header exceeds the first packet");
++                stopSong();
++                return;
++            }
++            if (id3Bytes) {
++                packetBytes = packetSize - id3Bytes;
++                memmove(packet, packet + id3Bytes, packetBytes);
++                continue;
++            }
++        }
++
++        uint8_t start = 0, length = 0;
++        if (ts_parsePacket(packet, &start, &length) && length && size_t(start) + length <= packetSize) {
++            const size_t contiguous = min<size_t>(length, InBuff.writeSpace());
++            memcpy(InBuff.getWritePtr(), packet + start, contiguous);
++            InBuff.bytesWritten(contiguous);
++            if (contiguous < length) {
++                memcpy(InBuff.getWritePtr(), packet + start + contiguous, length - contiguous);
++                InBuff.bytesWritten(length - contiguous);
++            }
++        }
++    }
++
++    const size_t filled = InBuff.bufferFilled();
++    const size_t startThreshold = min<size_t>(60000, InBuff.getBufsize() * 3 / 4);
++    if (!m_f_stream && (filled >= startThreshold ||
++        (segmentFinished && filled >= InBuff.getMaxBlockSize()))) {
++        m_f_stream = true;
++        AUDIO_INFO("HLS TS stream ready, buffered=%u B", unsigned(filled));
++    }
++    if (segmentFinished) m_f_continue = true;
++    else if (m_f_stream) streamDetection(_client->available());
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ void Audio::processWebStreamHLS() {
+@@ -4162,7 +4148,10 @@
+     else if(!strcmp(ct, "audio/aac"))                     ct_val = CT_AAC;
+     else if(!strcmp(ct, "audio/x-aac"))                   ct_val = CT_AAC;
+     else if(!strcmp(ct, "audio/aacp"))                    ct_val = CT_AAC;
+-    else if(!strcmp(ct, "video/mp2t")){                   ct_val = CT_AAC;  if(m_m3u8Codec == CODEC_MP3) ct_val = CT_MP3;} // see m3u8redirection()
++    else if(!strcmp(ct, "video/mp2t")) {
++        if (m_playlistFormat == FORMAT_M3U8) m_f_ts = true;
++        ct_val = m_m3u8Codec == CODEC_MP3 ? CT_MP3 : CT_AAC;
++    }
+     else if(!strcmp(ct, "audio/mp4"))                     ct_val = CT_M4A;
+     else if(!strcmp(ct, "audio/m4a"))                     ct_val = CT_M4A;
+     else if(!strcmp(ct, "audio/x-m4a"))                   ct_val = CT_M4A;

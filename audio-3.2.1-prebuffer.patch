@@ -1,0 +1,39 @@
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -3834,8 +3834,11 @@
+     static bool   lastFrames = false;
+     int32_t       bytesToDecode = InBuff.bufferFilled();
+     int16_t       bytesDecoded = 0;
++    static bool bufferingLiveMp3 = false;
++    const bool firstPlayCall = m_f_firstPlayCall;
+ 
+     if(m_f_firstPlayCall) {
++        bufferingLiveMp3 = false;
+         m_f_firstPlayCall = false;
+         count = 0;
+         oldAudioDataSize = 0;
+@@ -3845,6 +3848,24 @@
+         m_f_eof = false;
+     }
+     //--------------------------------------------------------------------------------
++
++    // Let the network loop keep filling the ring while live MP3 decoding waits.
++    if(m_streamType == ST_WEBSTREAM && m_codec == CODEC_MP3 &&
++       m_playlistFormat != FORMAT_M3U8) {
++        const uint16_t blockSize = InBuff.getMaxBlockSize();
++        if(!bufferingLiveMp3 && (firstPlayCall || bytesToDecode < blockSize)) {
++            bufferingLiveMp3 = true;
++            if(audio_info) audio_info("live MP3: buffering");
++        }
++        if(bufferingLiveMp3) {
++            if(bytesToDecode < InBuff.getBufsize()) {
++                if(m_f_allDataReceived) m_f_eof = true;
++                return;
++            }
++            bufferingLiveMp3 = false;
++            if(audio_info) audio_info("live MP3: starting buffered playback");
++        }
++    }
+ 
+     m_f_audioTaskIsDecoding = true;
+ 

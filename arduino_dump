@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -e
+
+echo "=== 1. CLI VERSION & PATH ==="
+which arduino-cli || true
+arduino-cli version
+
+echo -e "\n=== 2. ACTIVE CONFIG (YAML) ==="
+arduino-cli config dump
+
+echo -e "\n=== 3. INSTALLED CORES ==="
+arduino-cli core list
+
+echo -e "\n=== 4. INSTALLED TOOLS (UNDER ~/.arduino15/packages) ==="
+find ~/.arduino15/packages -maxdepth 4 -mindepth 3 2>/dev/null | sort || true
+
+echo -e "\n=== 5. INSTALLED LIBRARIES ==="
+arduino-cli lib list || true
+
+echo -e "\n=== 6. DISK USAGE OF ~/.arduino15 ==="
+du -sh ~/.arduino15 ~/.arduino15/* 2>/dev/null | sort -h || true
+
+echo '支持哪些开发板'
+arduino-cli board listall
+

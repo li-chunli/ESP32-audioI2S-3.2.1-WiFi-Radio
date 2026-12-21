@@ -1,0 +1,275 @@
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -504,74 +504,6 @@
+ }
+ 
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-// Serial diagnostics for the radio's outgoing GET and incoming HTTP headers.
+-static void traceHttpLine(const char* prefix, const char* line, size_t length) {
+-    Serial.print(prefix);
+-    const char* colon = static_cast<const char*>(memchr(line, ':', length));
+-    if(colon) {
+-        const size_t keyLength = colon - line;
+-        for(const char* key : {"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie"}) {
+-            if(strlen(key) == keyLength && !strncasecmp(line, key, keyLength)) {
+-                Serial.write(reinterpret_cast<const uint8_t*>(line), keyLength);
+-                Serial.println(": [redacted]");
+-                return;
+-            }
+-        }
+-    }
+-    Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+-    Serial.println();
+-}
+-
+-static void traceHttpRequest(WiFiClient& client, const char* request) {
+-    Serial.print("HTTP peer ");
+-    Serial.print(client.remoteIP());
+-    Serial.print(':');
+-    Serial.println(client.remotePort());
+-    while(*request) {
+-        size_t length = strcspn(request, "\r\n");
+-        if(!length) break;
+-        traceHttpLine("HTTP > ", request, length);
+-        request += length;
+-        if(*request == '\r') ++request;
+-        if(*request == '\n') ++request;
+-    }
+-}
+-
+-// The decoder normally stops at an error status. Read a bounded diagnostic
+-// preview before that connection is discarded, including delayed TCP data.
+-static void traceHttpError(WiFiClient& client) {
+-    char line[512];
+-    size_t used = 0, total = 0, bodyBytes = 0;
+-    bool headers = true, truncated = false;
+-    const uint32_t start = millis();
+-    while(total < 4096 && bodyBytes < 512 && millis() - start < 700) {
+-        if(!client.available()) {
+-            if(!client.connected()) break;
+-            delay(1);
+-            continue;
+-        }
+-        int c = client.read();
+-        if(c < 0) continue;
+-        ++total;
+-        if(headers) {
+-            if(c == '\r') continue;
+-            if(c == '\n') {
+-                if(used) traceHttpLine("HTTP < ", line, used);
+-                else headers = false;
+-                used = 0;
+-                truncated = false;
+-            } else if(used < sizeof(line)) line[used++] = char(c);
+-            else truncated = true;
+-        } else {
+-            line[bodyBytes++] = (c == '\n' || c == '\r' || c == '\t' || c >= 32) ? char(c) : '.';
+-        }
+-    }
+-    if(headers && used) traceHttpLine("HTTP < ", line, used);
+-    if(bodyBytes) traceHttpLine("HTTP < body: ", line, bodyBytes);
+-    if(truncated || headers || bodyBytes == 512 || total == 4096)
+-        Serial.println("HTTP < preview limited");
+-}
+-
+ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) { // user and pwd for authentification only, can be empty
+ 
+     bool     res           = false; // return value
+@@ -675,7 +607,6 @@
+         m_lastHost = x_ps_strdup(c_host);
+         AUDIO_INFO("%s has been established in %lu ms, free Heap: %lu bytes", m_f_ssl ? "SSL" : "Connection", (long unsigned int)dt, (long unsigned int)ESP.getFreeHeap());
+         m_f_running = true;
+-        traceHttpRequest(*_client, rqh);
+         _client->print(rqh);
+         if(endsWith(h_host, ".mp3" ))      m_expectedCodec  = CODEC_MP3;
+         if(endsWith(h_host, ".aac" ))      m_expectedCodec  = CODEC_AAC;
+@@ -773,7 +704,7 @@
+     strcat(rqh, "Accept-Encoding: identity;q=1,*;q=0\r\n");
+     strcat(rqh, "Connection: keep-alive\r\n\r\n");
+ 
+-    AUDIO_INFO("next URL: \"%s\"", host);
++    if (m_f_Log) log_i("next URL: \"%s\"", host);
+ 
+     WiFiClient* target = m_f_ssl ? static_cast<WiFiClient*>(&clientsecure) : &client;
+     if(_client != target || !_client->connected() || _client->remotePort() != port ||
+@@ -781,8 +712,9 @@
+         _client->stop();
+         _client = target;
+         m_httpPeerHost = "";
+-        AUDIO_INFO("HTTP connecting to %s:%u", hostwoext, unsigned(port));
++        if (m_f_Log) log_i("HTTP connecting to %s:%u", hostwoext, unsigned(port));
+         if(!_client->connect(hostwoext, port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms)) {
++            AUDIO_INFO("HTTP connection failed: %s:%u", hostwoext, unsigned(port));
+             x_ps_free(&hostwoext);
+             x_ps_free(&extension);
+             x_ps_free(&h_host);
+@@ -791,7 +723,6 @@
+         }
+         m_httpPeerHost = hostwoext;
+     }
+-    traceHttpRequest(*_client, rqh);
+     _client->print(rqh);
+ 
+     if(     endsWith(extension, ".mp3"))       m_expectedCodec  = CODEC_MP3;
+@@ -897,7 +828,6 @@
+         stopSong();
+         return false;
+     }
+-    traceHttpRequest(*_client, rqh);
+     _client->print(rqh);
+     if(endsWith(extension, ".mp3"))       m_expectedCodec  = CODEC_MP3;
+     if(endsWith(extension, ".aac"))       m_expectedCodec  = CODEC_AAC;
+@@ -2740,7 +2670,6 @@
+             goto exit;
+         }
+         if(*pl) {
+-            traceHttpLine("HTTP < playlist: ", pl, strlen(pl));
+             m_playlistContent.push_back(x_ps_strdup(pl));
+         }
+         if(!m_f_psramFound && m_playlistContent.size() == 101) {
+@@ -2937,8 +2866,6 @@
+                     return NULL;
+                 }
+             }
+-            if(m_codec == CODEC_NONE) {m_codec = CODEC_AAC; if(m_m3u8Codec == CODEC_MP3) m_codec = CODEC_MP3;}  // if we have no redirection
+-
+             constexpr char sequenceTag[] = "#EXT-X-MEDIA-SEQUENCE:";
+             if (startsWith(m_playlistContent[i], sequenceTag)) {
+                 const char* value = m_playlistContent[i] + sizeof(sequenceTag) - 1;
+@@ -3876,6 +3803,7 @@
+ 
+     char rhl[512] = {0}; // responseHeaderline
+     bool ct_seen = false;
++    uint8_t responseCodec = CODEC_NONE;
+ 
+     while(true) { // outer while
+         uint16_t pos = 0;
+@@ -3924,7 +3852,6 @@
+         }
+ 
+         rhl[pos] = 0;
+-        traceHttpLine("HTTP < ", rhl, pos);
+         int16_t posColon = indexOf(rhl, ":", 0); // lowercase all letters up to the colon
+         if(posColon >= 0) {
+             for(int i = 0; i < posColon; i++) { rhl[i] = toLowerCase(rhl[i]); }
+@@ -3938,8 +3865,7 @@
+             statusCode[3] = '\0';
+             int sc = atoi(statusCode);
+             if(sc > 310) { // e.g. HTTP/1.1 301 Moved Permanently
+-                if(audio_showstreamtitle) audio_showstreamtitle(rhl);
+-                traceHttpError(*_client);
++                AUDIO_INFO("HTTP request failed: %s", rhl);
+                 goto exit;
+             }
+         }
+@@ -3948,7 +3874,7 @@
+         //    log_w("cT: %s", rhl);
+             int idx = indexOf(rhl + 13, ";");
+             if(idx > 0) rhl[13 + idx] = '\0';
+-            if(parseContentType(rhl + 13)) ct_seen = true;
++            if(parseContentType(rhl + 13, responseCodec)) ct_seen = true;
+             else{
+                 log_w("unknown contentType %s", rhl + 13);
+                 goto exit;
+@@ -4110,11 +4036,10 @@
+     if(m_f_chunked && m_f_metadata)  m_streamType = ST_WEBSTREAM;
+ 
+ 
+-    if(m_codec != CODEC_NONE) {
++    if(responseCodec != CODEC_NONE) {
++        if (responseCodec != CODEC_OGG && !initializeDecoder(responseCodec)) return false;
++        m_codec = responseCodec;
+         m_dataMode = AUDIO_DATA; // Expecting data now
+-        if(!(m_codec == CODEC_OGG)){
+-            if(!initializeDecoder(m_codec)) return false;
+-        }
+         if(m_f_Log) { log_i("Switch to DATA, metaint is %d", m_metaint); }
+         if(m_playlistFormat != FORMAT_M3U8 && audio_lasthost) audio_lasthost(m_lastHost);
+     }
+@@ -4220,13 +4145,13 @@
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ // clang-format off
+-bool Audio::parseContentType(char* ct) {
++bool Audio::parseContentType(char* ct, uint8_t& responseCodec) {
+     enum : int { CT_NONE, CT_MP3, CT_AAC, CT_M4A, CT_WAV, CT_FLAC, CT_PLS, CT_M3U, CT_ASX, CT_M3U8, CT_TXT, CT_AACP, CT_OPUS, CT_OGG, CT_VORBIS };
+ 
+     strlower(ct);
+     trim(ct);
+ 
+-    m_codec = CODEC_NONE;
++    responseCodec = CODEC_NONE;
+     int ct_val = CT_NONE;
+ 
+     if(!strcmp(ct, "audio/mpeg")) ct_val = CT_MP3;
+@@ -4267,37 +4192,37 @@
+     else { ; }
+     switch(ct_val) {
+         case CT_MP3:
+-            m_codec = CODEC_MP3;
++            responseCodec = CODEC_MP3;
+             if(m_f_Log) { log_i("ContentType %s, format is mp3", ct); } // ok is likely mp3
+             break;
+         case CT_AAC:
+-            m_codec = CODEC_AAC;
++            responseCodec = CODEC_AAC;
+             if(m_f_Log) { log_i("ContentType %s, format is aac", ct); }
+             break;
+         case CT_M4A:
+-            m_codec = CODEC_M4A;
++            responseCodec = CODEC_M4A;
+             if(m_f_Log) { log_i("ContentType %s, format is aac", ct); }
+             break;
+         case CT_FLAC:
+-            m_codec = CODEC_FLAC;
++            responseCodec = CODEC_FLAC;
+             if(m_f_Log) { log_i("ContentType %s, format is flac", ct); }
+             break;
+         case CT_OPUS:
+-            m_codec = CODEC_OPUS;
++            responseCodec = CODEC_OPUS;
+             m_f_ogg = true; // opus is ogg
+             if(m_f_Log) { log_i("ContentType %s, format is opus", ct); }
+             break;
+         case CT_VORBIS:
+-            m_codec = CODEC_VORBIS;
++            responseCodec = CODEC_VORBIS;
+             m_f_ogg = true; // vorbis is ogg
+             log_i("ContentType %s, format is vorbis", ct);
+             break;
+         case CT_WAV:
+-            m_codec = CODEC_WAV;
++            responseCodec = CODEC_WAV;
+             if(m_f_Log) { log_i("ContentType %s, format is wav", ct); }
+             break;
+         case CT_OGG:
+-            m_codec = CODEC_OGG; // determine in first OGG packet -OPUS, VORBIS, FLAC
++            responseCodec = CODEC_OGG; // determine in first OGG packet -OPUS, VORBIS, FLAC
+             m_f_ogg = true; // maybe flac or opus or vorbis
+             break;
+         case CT_PLS: m_playlistFormat = FORMAT_PLS; break;
+@@ -4306,11 +4231,11 @@
+         case CT_M3U8: m_playlistFormat = FORMAT_M3U8; break;
+         case CT_TXT: // overwrite text/plain
+             if(m_expectedCodec == CODEC_AAC) {
+-                m_codec = CODEC_AAC;
++                responseCodec = CODEC_AAC;
+                 if(m_f_Log) log_i("set ct from M3U8 to AAC");
+             }
+             if(m_expectedCodec == CODEC_MP3) {
+-                m_codec = CODEC_MP3;
++                responseCodec = CODEC_MP3;
+                 if(m_f_Log) log_i("set ct from M3U8 to MP3");
+             }
+ 
+--- a/src/Audio.h
++++ b/src/Audio.h
+@@ -240,7 +240,7 @@
+   void            computeLimit();
+   void            Gain(int16_t* sample);
+   void            showstreamtitle(char* ml);
+-  bool            parseContentType(char* ct);
++  bool            parseContentType(char* ct, uint8_t& responseCodec);
+   bool            parseHttpResponseHeader();
+   bool            initializeDecoder(uint8_t codec);
+   esp_err_t       I2Sstart();

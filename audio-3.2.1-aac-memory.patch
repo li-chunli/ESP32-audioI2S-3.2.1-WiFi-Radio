@@ -1,0 +1,552 @@
+--- a/src/aac_decoder/libfaad/structs.h
++++ b/src/aac_decoder/libfaad/structs.h
+@@ -195,13 +195,13 @@
+     uint8_t    window_group_length[8];
+     uint8_t    window_shape;
+     uint8_t    scale_factor_grouping;
+-    uint16_t   sect_sfb_offset[8][15 * 8];
++    uint16_t   sect_sfb_offset[8][MAX_SFB + 1];
+     uint16_t   swb_offset[52];
+     uint16_t   swb_offset_max;
+-    uint8_t    sect_cb[8][15 * 8];
+-    uint16_t   sect_start[8][15 * 8];
+-    uint16_t   sect_end[8][15 * 8];
+-    uint8_t    sfb_cb[8][8 * 15];
++    uint8_t    sect_cb[8][MAX_SFB];
++    uint16_t   sect_start[8][MAX_SFB];
++    uint16_t   sect_end[8][MAX_SFB];
++    uint8_t    sfb_cb[8][MAX_SFB];
+     uint8_t    num_sec[8]; /* number of sections in a group */
+     uint8_t    global_gain;
+     int16_t    scale_factors[8][51]; /* [0..255] */
+@@ -218,7 +218,9 @@
+     pred_info pred;
+     ltp_info ltp;
+     ltp_info ltp2;
++#ifdef SSR_DEC
+     ssr_info ssr;
++#endif
+     uint16_t length_of_reordered_spectral_data; /* ER HCR data */
+     uint8_t  length_of_longest_codeword;
+     uint8_t  sf_concealment;/* ER RLVC data */
+@@ -234,8 +236,6 @@
+     int16_t   paired_channel;
+     uint8_t   element_instance_tag;
+     uint8_t   common_window;
+-    ic_stream ics1;
+-    ic_stream ics2;
+ } element; /* syntax element (SCE, CPE, LFE) */
+ typedef struct {
+     int      inited;
+@@ -518,6 +518,7 @@
+     uint8_t element_output_channels[MAX_SYNTAX_ELEMENTS]; /* element_output_channels:  determines the number of channels the element will output */
+     uint8_t element_alloced[MAX_SYNTAX_ELEMENTS];/* element_alloced:determines whether the data needed for the element is allocated or not*/
+     uint8_t alloced_channels;  /* alloced_channels: determines the number of channels where output data is allocated for*/
++    ic_stream* channel_workspace[2];
+     void*   sample_buffer; /* output data buffer */
+     uint8_t window_shape_prev[MAX_CHANNELS];
+     uint16_t ltp_lag[MAX_CHANNELS];
+@@ -534,7 +535,9 @@
+     uint8_t ps_used_global;
+     real_t* ssr_overlap[MAX_CHANNELS];
+     real_t* prev_fmd[MAX_CHANNELS];
++#ifdef SSR_DEC
+     real_t  ipqf_buffer[MAX_CHANNELS][4][96 / 4];
++#endif
+     pred_state* pred_stat[MAX_CHANNELS];
+     int16_t* lt_pred_stat[MAX_CHANNELS];
+     uint8_t error_state;
+--- a/src/aac_decoder/libfaad/neaacdec.cpp
++++ b/src/aac_decoder/libfaad/neaacdec.cpp
+@@ -406,6 +406,7 @@
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ const char* NeAACDecGetErrorMessage(unsigned const char errcode) {
++    if(errcode == FAAD_OUT_OF_MEMORY) return "AAC decoder out of memory";
+     if(errcode >= NUM_ERROR_MESSAGES) return NULL;
+     return err_msg[errcode];
+ }
+@@ -480,6 +481,7 @@
+     for(i = 0; i < MAX_SYNTAX_ELEMENTS; i++) { hDecoder->sbr[i] = NULL; }
+ #endif
+     hDecoder->drc = drc_init(REAL_CONST(1.0), REAL_CONST(1.0));
++    if (!hDecoder->drc) { faad_free(&hDecoder); return NULL; }
+     return hDecoder;
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+@@ -545,7 +547,7 @@
+     adts_header* adts = (adts_header*)faad_malloc(1 * sizeof(adts_header));
+     bitfile*       ld = (bitfile*)faad_malloc(1 * sizeof(bitfile));
+     NeAACDecStruct* hDecoder = (NeAACDecStruct*)hpDecoder;
+-    if((hDecoder == NULL) || (samplerate == NULL) || (channels == NULL) || (buffer_size == 0)){
++    if(!adif || !adts || !ld || (hDecoder == NULL) || (samplerate == NULL) || (channels == NULL) || (buffer_size == 0)){
+         ret = -1;
+         goto exit;
+     }
+@@ -633,6 +635,7 @@
+     else
+ #endif
+         hDecoder->fb = filter_bank_init(hDecoder->frameLength);
++    if (!hDecoder->fb) { ret = -1; goto exit; }
+ #ifdef LD_DEC
+     if(hDecoder->object_type == LD) hDecoder->frameLength >>= 1;
+ #endif
+@@ -699,6 +702,7 @@
+     else
+ #endif
+         hDecoder->fb = filter_bank_init(hDecoder->frameLength);
++    if (!hDecoder->fb) return -1;
+ #ifdef LD_DEC
+     if(hDecoder->object_type == LD) hDecoder->frameLength >>= 1;
+ #endif
+@@ -771,6 +775,7 @@
+         if (hDecoder->sbr[i]) sbrDecodeEnd(hDecoder->sbr[i]);
+     }
+ #endif
++    for (auto &workspace : hDecoder->channel_workspace) faad_free(&workspace);
+     if (hDecoder) faad_free(&hDecoder);
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+@@ -2330,8 +2335,10 @@
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ cfft_info* cffti(uint16_t n) {
+     cfft_info* cfft = (cfft_info*)faad_malloc(sizeof(cfft_info));
++    if (!cfft) return NULL;
+     cfft->n = n;
+     cfft->work = (complex_t*)faad_malloc(n * sizeof(complex_t));
++    if (!cfft->work) { faad_free(&cfft); return NULL; }
+ #ifndef FIXED_POINT
+     cfft->tab = (complex_t*)faad_malloc(n * sizeof(complex_t));
+     cffti1(n, cfft->tab, cfft->ifac);
+@@ -2367,6 +2374,7 @@
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ drc_info* drc_init(real_t cut, real_t boost) {
+     drc_info* drc = (drc_info*)faad_malloc(sizeof(drc_info));
++    if (!drc) return NULL;
+     memset(drc, 0, sizeof(drc_info));
+     drc->ctrl1 = cut;
+     drc->ctrl2 = boost;
+@@ -3824,7 +3832,8 @@
+ #endif /*FIXED_POINT*/
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ mdct_info* faad_mdct_init(uint16_t N) {
+-    mdct_info* mdct = (mdct_info*)faad_malloc(sizeof(mdct_info));
++    mdct_info* mdct = (mdct_info*)faad_malloc(sizeof(mdct_info) + (N / 4) * sizeof(complex_t));
++    if (!mdct) return NULL;
+     assert(N % 8 == 0);
+     mdct->N = N;
+     /* NOTE: For "small framelengths" in FIXED_POINT the coefficients need to be
+@@ -3852,6 +3861,7 @@
+     }
+     /* initialise fft */
+     mdct->cfft = cffti(N / 4);
++    if (!mdct->cfft) { faad_free(&mdct); return NULL; }
+ #ifdef PROFILE
+     mdct->cycles = 0;
+     mdct->fft_cycles = 0;
+@@ -3878,8 +3888,7 @@
+     real_t scale, b_scale = 0;
+     #endif
+ #endif
+-    // complex_t Z1[512];
+-    complex_t* Z1 = (complex_t*)ps_malloc(512 * sizeof(complex_t));
++    complex_t* Z1 = (complex_t*)(mdct + 1);
+     complex_t*      sincos = mdct->sincos;
+     uint16_t N = mdct->N;
+     uint16_t N2 = N >> 1;
+@@ -3948,15 +3957,13 @@
+     mdct->fft_cycles += count1;
+     mdct->cycles += (count2 - count1);
+ #endif
+-    faad_free(&Z1);
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ #ifdef LTP_DEC
+ void faad_mdct(mdct_info* mdct, real_t* X_in, real_t* X_out) {
+     uint16_t k;
+     complex_t       x;
+-    // complex_t Z1[512];
+-    complex_t* Z1 = (complex_t*)ps_malloc(512 * sizeof(complex_t));
++    complex_t* Z1 = (complex_t*)(mdct + 1);
+     complex_t*      sincos = mdct->sincos;
+     uint16_t N = mdct->N;
+     uint16_t N2 = N >> 1;
+@@ -4002,7 +4009,6 @@
+         X_out[N2 + n] = -IM(x);
+         X_out[N - 1 - n] = RE(x);
+     }
+-    if(Z1)free(Z1);
+ }
+ #endif
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+@@ -4011,14 +4017,17 @@
+ #ifdef LD_DEC
+     uint16_t frame_len_ld = frame_len / 2;
+ #endif
+-    fb_info* fb = (fb_info*)faad_malloc(sizeof(fb_info));
++    fb_info* fb = (fb_info*)faad_malloc(sizeof(fb_info) + 2 * frame_len * sizeof(real_t));
++    if (!fb) return NULL;
+     memset(fb, 0, sizeof(fb_info));
+     /* normal */
+     fb->mdct256 = faad_mdct_init(2 * nshort);
+     fb->mdct2048 = faad_mdct_init(2 * frame_len);
++    if (!fb->mdct256 || !fb->mdct2048) { filter_bank_end(fb); return NULL; }
+ #ifdef LD_DEC
+     /* LD */
+     fb->mdct1024 = faad_mdct_init(2 * frame_len_ld);
++    if (!fb->mdct1024) { filter_bank_end(fb); return NULL; }
+ #endif
+ #ifdef ALLOW_SMALL_FRAMELENGTH
+     if(frame_len == 1024) {
+@@ -4095,8 +4104,7 @@
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ void ifilter_bank(fb_info* fb, uint8_t window_sequence, uint8_t window_shape, uint8_t window_shape_prev, real_t* freq_in, real_t* time_out, real_t* overlap, uint8_t object_type, uint16_t frame_len) {
+     int16_t i;
+-    //    real_t transf_buf[2*1024] = {0};
+-    real_t* transf_buf = (real_t*)faad_calloc(2 * 1024, sizeof(real_t));
++    real_t* transf_buf = (real_t*)(fb + 1);
+     const real_t* window_long = NULL;
+     const real_t* window_long_prev = NULL;
+     const real_t* window_short = NULL;
+@@ -4224,7 +4232,7 @@
+     count = faad_get_ts() - count;
+     fb->cycles += count;
+ #endif
+-    faad_free(&transf_buf);
++
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ #ifdef LTP_DEC
+@@ -4403,8 +4411,8 @@
+     uint16_t numberOfSegments, numberOfSets, numberOfCodewords;
+     // codeword_t codeword[512];
+     // bits_t     segment[512];
+-    codeword_t* codeword = (codeword_t*)ps_malloc(sizeof(codeword_t) * 512);
+-    bits_t* segment = (bits_t*)ps_malloc(sizeof(bits_t) * 512);
++    codeword_t* codeword = (codeword_t*)faad_malloc(sizeof(codeword_t) * 512);
++    bits_t* segment = (bits_t*)faad_malloc(sizeof(bits_t) * 512);
+     uint16_t sp_offset[8];
+     uint16_t g, i, sortloop, set, bitsread;
+     /*uint16_t bitsleft, codewordsleft*/;
+@@ -4413,6 +4421,7 @@
+     const uint16_t sp_data_len = ics->length_of_reordered_spectral_data;
+     const uint8_t* PreSortCb;
+     /* no data (e.g. silence) */
++    if (!codeword || !segment) { ret = FAAD_OUT_OF_MEMORY; goto exit; }
+     if(sp_data_len == 0) {ret = 0; goto exit;}
+     /* since there is spectral data, at least one codeword has nonzero length */
+     if(ics->length_of_longest_codeword == 0) {ret = 10; goto exit;}
+@@ -7040,6 +7049,7 @@
+             hDecoder->pred_stat[channel] = NULL;
+         }
+         hDecoder->pred_stat[channel] = (pred_state*)faad_malloc(hDecoder->frameLength * sizeof(pred_state));
++        if (!hDecoder->pred_stat[channel]) return FAAD_OUT_OF_MEMORY;
+         reset_all_predictors(hDecoder->pred_stat[channel], hDecoder->frameLength);
+     }
+ #endif
+@@ -7051,6 +7061,7 @@
+             hDecoder->lt_pred_stat[channel] = NULL;
+         }
+         hDecoder->lt_pred_stat[channel] = (int16_t*)faad_malloc(hDecoder->frameLength * 4 * sizeof(int16_t));
++        if (!hDecoder->lt_pred_stat[channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->lt_pred_stat[channel], 0, hDecoder->frameLength * 4 * sizeof(int16_t));
+     }
+ #endif
+@@ -7069,6 +7080,7 @@
+         }
+ #endif
+         hDecoder->time_out[channel] = (real_t*)faad_malloc(mul * hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->time_out[channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->time_out[channel], 0, mul * hDecoder->frameLength * sizeof(real_t));
+     }
+ #if (defined(PS_DEC) || defined(DRM_PS))
+@@ -7078,6 +7090,7 @@
+             hDecoder->time_out[channel + 1] = NULL;
+         }
+         hDecoder->time_out[channel + 1] = (real_t*)faad_malloc(mul * hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->time_out[channel + 1]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->time_out[channel + 1], 0, mul * hDecoder->frameLength * sizeof(real_t));
+     }
+ #endif
+@@ -7086,16 +7099,19 @@
+         hDecoder->fb_intermed[channel] = NULL;
+     }
+     hDecoder->fb_intermed[channel] = (real_t*)faad_malloc(hDecoder->frameLength * sizeof(real_t));
++    if (!hDecoder->fb_intermed[channel]) return FAAD_OUT_OF_MEMORY;
+     memset(hDecoder->fb_intermed[channel], 0, hDecoder->frameLength * sizeof(real_t));
+ #ifdef SSR_DEC
+     if (hDecoder->object_type == SSR) {
+         if (hDecoder->ssr_overlap[channel] == NULL) {
+             hDecoder->ssr_overlap[channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->ssr_overlap[channel]) return FAAD_OUT_OF_MEMORY;
+             memset(hDecoder->ssr_overlap[channel], 0, 2 * hDecoder->frameLength * sizeof(real_t));
+         }
+         if (hDecoder->prev_fmd[channel] == NULL) {
+             uint16_t k;
+             hDecoder->prev_fmd[channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->prev_fmd[channel]) return FAAD_OUT_OF_MEMORY;
+             for (k = 0; k < 2 * hDecoder->frameLength; k++) hDecoder->prev_fmd[channel][k] = REAL_CONST(-1);
+         }
+     }
+@@ -7111,10 +7127,12 @@
+         /* allocate the state only when needed */
+         if (hDecoder->pred_stat[channel] == NULL) {
+             hDecoder->pred_stat[channel] = (pred_state*)faad_malloc(hDecoder->frameLength * sizeof(pred_state));
++            if (!hDecoder->pred_stat[channel]) return FAAD_OUT_OF_MEMORY;
+             reset_all_predictors(hDecoder->pred_stat[channel], hDecoder->frameLength);
+         }
+         if (hDecoder->pred_stat[paired_channel] == NULL) {
+             hDecoder->pred_stat[paired_channel] = (pred_state*)faad_malloc(hDecoder->frameLength * sizeof(pred_state));
++            if (!hDecoder->pred_stat[paired_channel]) return FAAD_OUT_OF_MEMORY;
+             reset_all_predictors(hDecoder->pred_stat[paired_channel], hDecoder->frameLength);
+         }
+     }
+@@ -7124,10 +7142,12 @@
+         /* allocate the state only when needed */
+         if (hDecoder->lt_pred_stat[channel] == NULL) {
+             hDecoder->lt_pred_stat[channel] = (int16_t*)faad_malloc(hDecoder->frameLength * 4 * sizeof(int16_t));
++            if (!hDecoder->lt_pred_stat[channel]) return FAAD_OUT_OF_MEMORY;
+             memset(hDecoder->lt_pred_stat[channel], 0, hDecoder->frameLength * 4 * sizeof(int16_t));
+         }
+         if (hDecoder->lt_pred_stat[paired_channel] == NULL) {
+             hDecoder->lt_pred_stat[paired_channel] = (int16_t*)faad_malloc(hDecoder->frameLength * 4 * sizeof(int16_t));
++            if (!hDecoder->lt_pred_stat[paired_channel]) return FAAD_OUT_OF_MEMORY;
+             memset(hDecoder->lt_pred_stat[paired_channel], 0, hDecoder->frameLength * 4 * sizeof(int16_t));
+         }
+     }
+@@ -7143,38 +7163,46 @@
+         }
+ #endif
+         hDecoder->time_out[channel] = (real_t*)faad_malloc(mul * hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->time_out[channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->time_out[channel], 0, mul * hDecoder->frameLength * sizeof(real_t));
+     }
+     if (hDecoder->time_out[paired_channel] == NULL) {
+         hDecoder->time_out[paired_channel] = (real_t*)faad_malloc(mul * hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->time_out[paired_channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->time_out[paired_channel], 0, mul * hDecoder->frameLength * sizeof(real_t));
+     }
+     if (hDecoder->fb_intermed[channel] == NULL) {
+         hDecoder->fb_intermed[channel] = (real_t*)faad_malloc(hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->fb_intermed[channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->fb_intermed[channel], 0, hDecoder->frameLength * sizeof(real_t));
+     }
+     if (hDecoder->fb_intermed[paired_channel] == NULL) {
+         hDecoder->fb_intermed[paired_channel] = (real_t*)faad_malloc(hDecoder->frameLength * sizeof(real_t));
++        if (!hDecoder->fb_intermed[paired_channel]) return FAAD_OUT_OF_MEMORY;
+         memset(hDecoder->fb_intermed[paired_channel], 0, hDecoder->frameLength * sizeof(real_t));
+     }
+ #ifdef SSR_DEC
+     if (hDecoder->object_type == SSR) {
+         if (hDecoder->ssr_overlap[channel] == NULL) {
+             hDecoder->ssr_overlap[channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->ssr_overlap[channel]) return FAAD_OUT_OF_MEMORY;
+             memset(hDecoder->ssr_overlap[channel], 0, 2 * hDecoder->frameLength * sizeof(real_t));
+         }
+         if (hDecoder->ssr_overlap[paired_channel] == NULL) {
+             hDecoder->ssr_overlap[paired_channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->ssr_overlap[paired_channel]) return FAAD_OUT_OF_MEMORY;
+             memset(hDecoder->ssr_overlap[paired_channel], 0, 2 * hDecoder->frameLength * sizeof(real_t));
+         }
+         if (hDecoder->prev_fmd[channel] == NULL) {
+             uint16_t k;
+             hDecoder->prev_fmd[channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->prev_fmd[channel]) return FAAD_OUT_OF_MEMORY;
+             for (k = 0; k < 2 * hDecoder->frameLength; k++) hDecoder->prev_fmd[channel][k] = REAL_CONST(-1);
+         }
+         if (hDecoder->prev_fmd[paired_channel] == NULL) {
+             uint16_t k;
+             hDecoder->prev_fmd[paired_channel] = (real_t*)faad_malloc(2 * hDecoder->frameLength * sizeof(real_t));
++            if (!hDecoder->prev_fmd[paired_channel]) return FAAD_OUT_OF_MEMORY;
+             for (k = 0; k < 2 * hDecoder->frameLength; k++) hDecoder->prev_fmd[paired_channel][k] = REAL_CONST(-1);
+         }
+     }
+@@ -7186,6 +7214,7 @@
+     uint8_t retval = 0;
+     int     output_channels;
+     real_t* spec_coef = (real_t*)faad_malloc(1024 * sizeof(real_t));
++    if (!spec_coef) return FAAD_OUT_OF_MEMORY;
+ #ifdef PROFILE
+     int64_t count = faad_get_ts();
+ #endif
+@@ -7312,10 +7341,10 @@
+             retval = 19;
+             goto exit;
+         }
+-        if (sce->ics1.window_sequence == EIGHT_SHORT_SEQUENCE)
+-            hDecoder->sbr[ele]->maxAACLine = 8 * min(sce->ics1.swb_offset[max(sce->ics1.max_sfb - 1, 0)], sce->ics1.swb_offset_max);
++        if (ics->window_sequence == EIGHT_SHORT_SEQUENCE)
++            hDecoder->sbr[ele]->maxAACLine = 8 * min(ics->swb_offset[max(ics->max_sfb - 1, 0)], ics->swb_offset_max);
+         else
+-            hDecoder->sbr[ele]->maxAACLine = min(sce->ics1.swb_offset[max(sce->ics1.max_sfb - 1, 0)], sce->ics1.swb_offset_max);
++            hDecoder->sbr[ele]->maxAACLine = min(ics->swb_offset[max(ics->max_sfb - 1, 0)], ics->swb_offset_max);
+             /* check if any of the PS tools is used */
+     #if (defined(PS_DEC) || defined(DRM_PS))
+         if (hDecoder->ps_used[ele] == 0) {
+@@ -7359,6 +7388,7 @@
+ #ifdef PROFILE
+     int64_t count = faad_get_ts();
+ #endif
++    if (!spec_coef1 || !spec_coef2) { retval = FAAD_OUT_OF_MEMORY; goto exit; }
+     if (hDecoder->element_alloced[hDecoder->fr_ch_ele] != 2) {
+         retval = allocate_channel_pair(hDecoder, cpe->channel, (uint8_t)cpe->paired_channel);
+         if (retval > 0) goto exit;
+@@ -7506,10 +7536,10 @@
+             retval = 19;
+             goto exit;
+         }
+-        if (cpe->ics1.window_sequence == EIGHT_SHORT_SEQUENCE)
+-            hDecoder->sbr[ele]->maxAACLine = 8 * min(cpe->ics1.swb_offset[max(cpe->ics1.max_sfb - 1, 0)], cpe->ics1.swb_offset_max);
++        if (ics1->window_sequence == EIGHT_SHORT_SEQUENCE)
++            hDecoder->sbr[ele]->maxAACLine = 8 * min(ics1->swb_offset[max(ics1->max_sfb - 1, 0)], ics1->swb_offset_max);
+         else
+-            hDecoder->sbr[ele]->maxAACLine = min(cpe->ics1.swb_offset[max(cpe->ics1.max_sfb - 1, 0)], cpe->ics1.swb_offset_max);
++            hDecoder->sbr[ele]->maxAACLine = min(ics1->swb_offset[max(ics1->max_sfb - 1, 0)], ics1->swb_offset_max);
+         retval = sbrDecodeCoupleFrame(hDecoder->sbr[ele], hDecoder->time_out[ch0], hDecoder->time_out[ch1], hDecoder->postSeekResetFlag, hDecoder->downSampledSBR);
+         if (retval > 0) { goto exit; }
+     } else if (((hDecoder->sbr_present_flag == 1) || (hDecoder->forceUpSampling == 1)) && !hDecoder->sbr_alloced[hDecoder->fr_ch_ele]) {
+@@ -8046,13 +8076,22 @@
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ /* Table 4.4.4 and */
+ /* Table 4.4.9 */
++// Each channel has its own allocation. Reuse these workspaces for the decoder lifetime.
++static ic_stream* reset_channel_workspace(NeAACDecStruct* decoder, size_t channel) {
++    auto*& workspace = decoder->channel_workspace[channel];
++    if (!workspace) workspace = (ic_stream*)faad_malloc(sizeof(ic_stream));
++    if (workspace) memset(workspace, 0, sizeof(*workspace));
++    return workspace;
++}
++
+ uint8_t single_lfe_channel_element(NeAACDecStruct* hDecoder, bitfile* ld, uint8_t channel, uint8_t* tag) {
+     uint8_t retval = 0;
+-    //  element       sce = {0};
+-    element*   sce = (element*)faad_calloc(1, sizeof(element));
+-    ic_stream* ics = &(sce->ics1);
+-    // int16_t spec_data[1024] = {0};
++    element syntax = {};
++    element* sce = &syntax;
++    ic_stream* ics = reset_channel_workspace(hDecoder, 0);
++    if (!ics) return FAAD_OUT_OF_MEMORY;
+     int16_t* spec_data = (int16_t*)faad_calloc(1024, sizeof(int16_t));
++    if (!spec_data) return FAAD_OUT_OF_MEMORY;
+     sce->element_instance_tag = (uint8_t)faad_getbits(ld, LEN_TAG);
+     *tag = sce->element_instance_tag;
+     sce->channel = channel;
+@@ -8078,21 +8117,25 @@
+     if (retval > 0) goto exit;
+     retval = 0;
+ exit:
+-    faad_free(&sce);
+     faad_free(&spec_data);
+     return retval;
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+ /* Table 4.4.5 */
+ uint8_t channel_pair_element(NeAACDecStruct* hDecoder, bitfile* ld, uint8_t channels, uint8_t* tag) {
+-    // int16_t spec_data1[1024] = {0};
+-    // int16_t spec_data2[1024] = {0};
++    element syntax = {};
++    element* cpe = &syntax;
++    ic_stream* ics1 = reset_channel_workspace(hDecoder, 0);
++    ic_stream* ics2 = reset_channel_workspace(hDecoder, 1);
++    if (!ics1 || !ics2) return FAAD_OUT_OF_MEMORY;
++
+     int16_t* spec_data1 = (int16_t*)faad_calloc(1024, sizeof(int16_t));
+     int16_t* spec_data2 = (int16_t*)faad_calloc(1024, sizeof(int16_t));
+-    // element    cpe = {0};
+-    element*   cpe = (element*)faad_calloc(1, sizeof(element));
+-    ic_stream* ics1 = &(cpe->ics1);
+-    ic_stream* ics2 = &(cpe->ics2);
++    if (!spec_data1 || !spec_data2) {
++        faad_free(&spec_data1);
++        faad_free(&spec_data2);
++        return FAAD_OUT_OF_MEMORY;
++    }
+     uint8_t    result;
+     cpe->channel = channels;
+     cpe->paired_channel = channels + 1;
+@@ -8168,7 +8211,6 @@
+ exit:
+     faad_free(&spec_data1);
+     faad_free(&spec_data2);
+-    faad_free(&cpe);
+     return result;
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+@@ -8448,8 +8490,9 @@
+     (void)ch;
+     uint8_t    this_layer_stereo = (hDecoder->channelConfiguration > 1) ? 1 : 0;
+     element    cpe = {0};
+-    ic_stream* ics1 = &(cpe.ics1);
+-    ic_stream* ics2 = &(cpe.ics2);
++    ic_stream channel1 = {}, channel2 = {};
++    ic_stream* ics1 = &channel1;
++    ic_stream* ics2 = &channel2;
+     int16_t*   spec_data;
+     (void)spec_data;
+     int16_t spec_data1[1024] = {0};
+@@ -8748,6 +8791,7 @@
+             /* if "faad_getbits" detects error and returns "0", "k" is never
+                incremented and we cannot leave the while loop */
+             if (ld->error != 0) return 14;
++            if (i >= MAX_SFB) return 15;
+ #ifdef ERROR_RESILIENCE
+             if (hDecoder->aacSectionDataResilienceFlag) sect_cb_bits = 5;
+ #endif
+@@ -8775,13 +8819,13 @@
+ #ifdef ERROR_RESILIENCE
+             }
+ #endif
+-            while ((sect_len_incr == sect_esc_val) /* &&
+-                (k+sect_len < ics->max_sfb)*/)
+-            {
++            while (sect_len_incr == sect_esc_val) {
+                 sect_len += sect_len_incr;
++                if (sect_len > ics->max_sfb - k) return 15;
+                 sect_len_incr = (uint8_t)faad_getbits(ld, sect_bits);
+             }
+             sect_len += sect_len_incr;
++            if (sect_len == 0 || sect_len > ics->max_sfb - k) return 15;
+             ics->sect_start[g][i] = k;
+             ics->sect_end[g][i] = k + sect_len;
+ #if 0
+@@ -8790,13 +8834,6 @@
+ #if 0
+             printf("%d\n", ics->sect_end[g][i]);
+ #endif
+-            if (ics->window_sequence == EIGHT_SHORT_SEQUENCE) {
+-                if (k + sect_len > 8 * 15) return 15;
+-                if (i >= 8 * 15) return 15;
+-            } else {
+-                if (k + sect_len > MAX_SFB) return 15;
+-                if (i >= MAX_SFB) return 15;
+-            }
+             for (sfb = k; sfb < k + sect_len; sfb++) {
+                 ics->sfb_cb[g][sfb] = ics->sect_cb[g][i];
+ #if 0
+--- a/src/aac_decoder/libfaad/neaacdec.h
++++ b/src/aac_decoder/libfaad/neaacdec.h
+@@ -224,6 +224,7 @@
+ #define BYTE_NUMBIT_LD        3
+ #define bit2byte(a)           ((a + 7) >> BYTE_NUMBIT_LD)
+ #define NUM_ERROR_MESSAGES    34
++#define FAAD_OUT_OF_MEMORY    34
+ #define ESC_VAL               7
+ #define SSR_BANDS             4
+ #define PQFTAPS               96
+--- a/src/aac_decoder/aac_decoder.cpp
++++ b/src/aac_decoder/aac_decoder.cpp
+@@ -166,11 +166,11 @@
+ 
+             uint8_t specificInfo[2];
+             createAudioSpecificConfig(specificInfo, aacProfile, get_sr_index(aacSamplerate), aacChannels);
+-            int8_t err = NeAACDecInit2(hAac, specificInfo, 2, &aacSamplerate, &aacChannels);(void)err;
++            if (NeAACDecInit2(hAac, specificInfo, 2, &aacSamplerate, &aacChannels) != 0) return -1;
+         }
+         else{
+             NeAACDecSetConfiguration(hAac, conf);
+-            int8_t err = NeAACDecInit(hAac, inbuf, *bytesLeft, &aacSamplerate, &aacChannels); (void)err;
++            if (NeAACDecInit(hAac, inbuf, *bytesLeft, &aacSamplerate, &aacChannels) < 0) return -1;
+         }
+         f_firstCall = true;
+     }

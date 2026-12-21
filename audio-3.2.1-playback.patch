@@ -1,0 +1,413 @@
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -322,6 +322,8 @@
+     m_f_rtsp = false;     // RTSP (m3u8)stream
+     m_f_m3u8data = false; // set again in processM3U8entries() if necessary
+     m_f_continue = false;
++    m_hlsNextPoll = millis();
++    m_hlsNextSequence = 0;
+     m_f_ts = false;
+     m_f_ogg = false;
+     m_f_m4aID3dataAreRead = false;
+@@ -2625,9 +2627,6 @@
+     }
+     else { // m3u8 datastream only
+         const char* host = NULL;
+-        static uint8_t no_host_cnt = 0;
+-        static uint32_t no_host_timer = millis();
+-        if(no_host_timer > millis()) {return;}
+         switch(m_dataMode) {
+             case HTTP_RESPONSE_HEADER:
+                 static uint8_t count = 0;
+@@ -2641,17 +2640,15 @@
+                 break;
+             case AUDIO_PLAYLISTINIT: readPlayListData(); break;
+             case AUDIO_PLAYLISTDATA:
++                if (static_cast<int32_t>(millis() - m_hlsNextPoll) < 0) break;
+                 host = parsePlaylist_M3U8();
+-                if(!host) no_host_cnt++; else {no_host_cnt = 0; no_host_timer = millis();}
+-                if(no_host_cnt == 2){no_host_timer = millis() + 2000;} // no new url? wait 2 seconds
+-                if(host) { // host contains the next playlist URL
+-                    httpPrint(host);
+-                    m_dataMode = HTTP_RESPONSE_HEADER;
+-                }
+-                else { // host == NULL means connect to m3u8 URL
+-                    if(m_lastM3U8host) {m_f_reset_m3u8Codec = false; connecttohost(m_lastM3U8host);}
+-                    else               {httpPrint(m_lastHost);}      // if url has no first redirection
+-                    m_dataMode = HTTP_RESPONSE_HEADER;               // we have a new playlist now
++                if (host) {
++                    if (httpPrint(host)) m_dataMode = HTTP_RESPONSE_HEADER;
++                } else if (m_f_running) {
++                    if (httpPrint(m_lastM3U8host ? m_lastM3U8host : m_lastHost)) {
++                        m_dataMode = HTTP_RESPONSE_HEADER;
++                        m_hlsNextPoll = millis() + 1000;
++                    }
+                 }
+                 break;
+             case AUDIO_DATA:
+@@ -2914,17 +2911,9 @@
+     // http://n3fa-e2.revma.ihrhls.com/zc7729/63_sdtszizjcjbz02/main/163374039.aac
+ 
+     if(!m_lastHost) {log_e("m_lastHost is NULL"); return NULL;} // guard
+-    static uint64_t xMedSeq = 0;
+-    static boolean  f_mediaSeq_found = false;
+-    boolean         f_EXTINF_found = false;
+-    char            llasc[21]; // uint64_t max = 18,446,744,073,709,551,615  thats 20 chars + \0
+-    if(m_f_firstM3U8call) {
+-        m_f_firstM3U8call = false;
+-        xMedSeq = 0;
+-        f_mediaSeq_found = false;
+-    }
+-
+-    uint8_t     lines = m_playlistContent.size();
++    uint64_t sequence = 0;
++    bool hasSequence = false;
++    const size_t lines = m_playlistContent.size();
+     bool        f_begin = false;
+     const char* ret;
+     if(lines) {
+@@ -2950,30 +2939,22 @@
+             }
+             if(m_codec == CODEC_NONE) {m_codec = CODEC_AAC; if(m_m3u8Codec == CODEC_MP3) m_codec = CODEC_MP3;}  // if we have no redirection
+ 
+-            // "#EXT-X-DISCONTINUITY-SEQUENCE: // not used, 0: seek for continuity numbers, is sometimes not set
+-            // "#EXT-X-MEDIA-SEQUENCE:"        // not used, is unreliable
+-            if(startsWith(m_playlistContent[i], "#EXT-X-VERSION:")) continue;
+-            if(startsWith(m_playlistContent[i], "#EXT-X-ALLOW-CACHE:")) continue;
+-            if(startsWith(m_playlistContent[i], "##")) continue;
+-            if(startsWith(m_playlistContent[i], "#EXT-X-INDEPENDENT-SEGMENTS")) continue;
+-            if(startsWith(m_playlistContent[i], "#EXT-X-PROGRAM-DATE-TIME:")) continue;
+-
+-            if(!f_mediaSeq_found) {
+-                xMedSeq = m3u8_findMediaSeqInURL();
+-                if(xMedSeq == UINT64_MAX) {
+-                    log_e("X MEDIA SEQUENCE NUMBER not found");
+-                    stopSong();
+-                    return NULL;
+-                }
+-                else f_mediaSeq_found = true;
+-            }
+-
+-            if(startsWith(m_playlistContent[i], "#EXTINF")) {
+-                f_EXTINF_found = true;
++            constexpr char sequenceTag[] = "#EXT-X-MEDIA-SEQUENCE:";
++            if (startsWith(m_playlistContent[i], sequenceTag)) {
++                const char* value = m_playlistContent[i] + sizeof(sequenceTag) - 1;
++                char* end = nullptr;
++                sequence = strtoull(value, &end, 10);
++                hasSequence = end != value && *end == '\0' && sequence < UINT64_MAX;
++                continue;
++            }
++
++            if(startsWith(m_playlistContent[i], "#EXTINF:")) {
+                 if(STfromEXTINF(m_playlistContent[i])) { showstreamtitle(m_chbuf); }
+-                i++;
+-                if(startsWith(m_playlistContent[i], "#")) i++;   // #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20....
+-                if(i == lines) continue; // and exit for()
++                while (++i < lines && (m_playlistContent[i][0] == '#' || m_playlistContent[i][0] == '\0')) {}
++                if (i == lines) break;
++
++                const uint64_t segmentSequence = sequence++;
++                if (hasSequence && segmentSequence < m_hlsNextSequence) continue;
+ 
+                 char* tmp = nullptr;
+                 if(!startsWith(m_playlistContent[i], "http")) {
+@@ -2984,10 +2965,12 @@
+ 
+                     if(m_lastM3U8host) {
+                         tmp = x_ps_calloc(strlen(m_lastM3U8host) + strlen(m_playlistContent[i]) + 1, sizeof(char));
++                        if (!tmp) break;
+                         strcpy(tmp, m_lastM3U8host);
+                     }
+                     else {
+                         tmp = x_ps_calloc(strlen(m_lastHost) + strlen(m_playlistContent[i]) + 1, sizeof(char));
++                        if (!tmp) break;
+                         strcpy(tmp, m_lastHost);
+                     }
+ 
+@@ -3014,104 +2997,33 @@
+                 }
+                 else { tmp = strdup(m_playlistContent[i]); }
+ 
+-                if(f_mediaSeq_found) {
+-                    lltoa(xMedSeq, llasc, 10);
+-                    if(indexOf(tmp, llasc) > 0) {
+-                        m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+-                        xMedSeq++;
+-                    }
+-                    else{
+-                        lltoa(xMedSeq + 1, llasc, 10);
+-                        if(indexOf(tmp, llasc) > 0) {
+-                            m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+-                            log_w("mediaseq %llu skipped", xMedSeq);
+-                            xMedSeq+= 2;
+-                        }
+-                    }
++                if (!tmp) break;
++                const uint32_t hash = simpleHash(tmp);
++                if (!hasSequence && std::find(m_hashQueue.begin(), m_hashQueue.end(), hash) != m_hashQueue.end()) {
++                    x_ps_free(&tmp);
++                    continue;
+                 }
+-                else { // without mediaSeqNr, with hash
+-                    uint32_t hash = simpleHash(tmp);
+-                    if(m_hashQueue.size() == 0) {
+-                        m_hashQueue.insert(m_hashQueue.begin(), hash);
+-                        m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+-                    }
+-                    else {
+-                        bool known = false;
+-                        for(int i = 0; i < m_hashQueue.size(); i++) {
+-                            if(hash == m_hashQueue[i]) {
+-                                if(m_f_Log) log_i("file already known %s", tmp);
+-                                known = true;
+-                            }
+-                        }
+-                        if(!known) {
+-                            m_hashQueue.insert(m_hashQueue.begin(), hash);
+-                            m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+-                        }
+-                    }
+-                    if(m_hashQueue.size() > 20) m_hashQueue.pop_back();
++                m_playlistURL.insert(m_playlistURL.begin(), tmp);
++                if (hasSequence) {
++                    m_hlsNextSequence = segmentSequence + 1;
++                } else {
++                    m_hashQueue.insert(m_hashQueue.begin(), hash);
++                    if (m_hashQueue.size() > 20) m_hashQueue.pop_back();
+                 }
+ 
+-                x_ps_free(&tmp);
+-
+                 continue;
+             }
+         }
+         vector_clear_and_shrink(m_playlistContent); // clear after reading everything, m_playlistContent.size is now 0
+     }
+ 
+-    if(m_playlistURL.size() > 0) {
++    if (!m_playlistURL.empty()) {
+         x_ps_free(&m_playlistBuff);
+-
+-        if(m_playlistURL[m_playlistURL.size() - 1]) {
+-            m_playlistBuff = strdup(m_playlistURL[m_playlistURL.size() - 1]);
+-            x_ps_free(&m_playlistURL[m_playlistURL.size() - 1]);
+-            m_playlistURL.pop_back();
+-            m_playlistURL.shrink_to_fit();
+-        }
++        m_playlistBuff = m_playlistURL.back();
++        m_playlistURL.pop_back();
+         if(m_f_Log) log_i("now playing %s", m_playlistBuff);
+-        if(endsWith(m_playlistBuff, "ts")) m_f_ts = true;
+-        if(indexOf(m_playlistBuff, ".ts?") > 0) m_f_ts = true;
++        m_f_ts = endsWith(m_playlistBuff, ".ts") || indexOf(m_playlistBuff, ".ts?") > 0;
+         return m_playlistBuff;
+-    }
+-    else {
+-        if(f_EXTINF_found) {
+-            if(f_mediaSeq_found) {
+-                if(m_playlistContent.size() == 0) return NULL;
+-                uint64_t mediaSeq = m3u8_findMediaSeqInURL();
+-                if(xMedSeq == 0 || xMedSeq == UINT64_MAX) {
+-                    log_e("xMediaSequence not found");
+-                    connecttohost(m_lastHost);
+-                }
+-                if(mediaSeq < xMedSeq) {
+-                    uint64_t diff = xMedSeq - mediaSeq;
+-                    if(diff < 10) { ; }
+-                    else {
+-                        if(m_playlistContent.size() > 0) {
+-                            for(int j = 0; j < lines; j++) {
+-                                if(m_f_Log) log_i("lines %i, %s", lines, m_playlistContent[j]);
+-                            }
+-                        }
+-                        else { ; }
+-
+-                        if(m_playlistURL.size() > 0) {
+-                            for(int j = 0; j < m_playlistURL.size(); j++) {
+-                                if(m_f_Log) log_i("m_playlistURL lines %i, %s", j, m_playlistURL[j]);
+-                            }
+-                        }
+-                        else { ; }
+-
+-                        if(m_playlistURL.size() == 0) {
+-                            m_f_reset_m3u8Codec = false;
+-                            connecttohost(m_lastHost);
+-                        }
+-                    }
+-                }
+-                else {
+-                    if(mediaSeq != UINT64_MAX) { log_e("err, %u packets lost from %u, to %u", mediaSeq - xMedSeq, xMedSeq, mediaSeq); }
+-                    xMedSeq = mediaSeq;
+-                }
+-            } // f_medSeq_found
+-        }
+     }
+     return NULL;
+ }
+@@ -3219,104 +3131,6 @@
+     return tmp; // it's a redirection, a new m3u8 playlist
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-uint64_t Audio::m3u8_findMediaSeqInURL() { // We have no clue what the media sequence is
+-/*
+-myList:     #EXTM3U
+-            #EXT-X-VERSION:3
+-            #EXT-X-TARGETDURATION:4
+-            #EXT-X-MEDIA-SEQUENCE:227213779
+-            #EXT-X-DISCONTINUITY-SEQUENCE:0
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316100954"
+-            media-ur748eh1d_b192000_227213779.aac
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316100957"
+-            media-ur748eh1d_b192000_227213780.aac
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101000"
+-            media-ur748eh1d_b192000_227213781.aac
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101003"
+-            media-ur748eh1d_b192000_227213782.aac
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101006"
+-            media-ur748eh1d_b192000_227213783.aac
+-            #EXTINF:3.008,
+-            #MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101009"
+-            media-ur748eh1d_b192000_227213784.aac
+-
+-result:     m_linesWithSeqNr[0] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316100954"media-ur748eh1d_b192000_227213779.aac
+-            m_linesWithSeqNr[1] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316100957"media-ur748eh1d_b192000_227213780.aac
+-            m_linesWithSeqNr[2] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101000"media-ur748eh1d_b192000_227213781.aac
+-            m_linesWithSeqNr[3] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101003"media-ur748eh1d_b192000_227213782.aac
+-            m_linesWithSeqNr[4] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101006"media-ur748eh1d_b192000_227213783.aac
+-            m_linesWithSeqNr[5] = #EXTINF:3.008,#MY-USER-CHUNK-DATA-1:ON-TEXT-DATA="20250316101009"media-ur748eh1d_b192000_227213784.aac */
+-
+-    std::vector<char*> m_linesWithSeqNr;
+-    bool addNextLine = false;
+-    int idx = -1;
+-    for(uint16_t i = 0; i < m_playlistContent.size(); i++) {
+-    //  log_w("pl%i = %s", i, m_playlistContent[i]);
+-        if(!startsWith(m_playlistContent[i], "#EXTINF:") && addNextLine) {
+-            m_linesWithSeqNr[idx] = x_ps_realloc(m_linesWithSeqNr[idx], strlen(m_linesWithSeqNr[idx]) + strlen(m_playlistContent[i]) + 1);
+-            if(!m_linesWithSeqNr[idx]) { log_e("realloc failed"); return UINT64_MAX; }
+-            strcat(m_linesWithSeqNr[idx], m_playlistContent[i]);
+-        }
+-        if(startsWith(m_playlistContent[i], "#EXTINF:")) {
+-            idx++;
+-            m_linesWithSeqNr.push_back(x_ps_strdup(m_playlistContent[i]));
+-            addNextLine = true;
+-        }
+-    }
+-
+-    // for (uint16_t i = 0; i < m_linesWithSeqNr.size(); i++) {
+-    //     log_w("m_linesWithSeqNr[%i] = %s", i, m_linesWithSeqNr[i]);
+-    // }
+-
+-    if(m_linesWithSeqNr.size() < 2) {
+-        log_e("not enough lines with \"#EXTINF:\" found");
+-        return UINT64_MAX;
+-    }
+-
+-    // Look for differences from right:                                                    ∨
+-    // http://lampsifmlive.mdc.akamaized.net/strmLampsi/userLampsi/l_50551_3318804060_229668.aac
+-    // http://lampsifmlive.mdc.akamaized.net/strmLampsi/userLampsi/l_50551_3318810050_229669.aac
+-    // go back to first digit:                                                        ∧
+-
+-
+-    int16_t len = strlen(m_linesWithSeqNr[0]) - 1;
+-    int16_t qm = indexOf(m_linesWithSeqNr[0], "?", 0);
+-    if(qm > 0) len = qm; // If we find a question mark, look to the left of it
+-
+-    char*    pEnd;
+-    uint64_t MediaSeq = 0;
+-    char     llasc[21]; // uint64_t max = 18,446,744,073,709,551,615  thats 20 chars + \0
+-
+-    for(int16_t pos = len; pos >= 0; pos--) {
+-        if(isdigit(m_linesWithSeqNr[0][pos])) {
+-            while(isdigit(m_linesWithSeqNr[0][pos])) pos--;
+-            pos++;
+-            uint64_t a, b, c;
+-            a = strtoull(m_linesWithSeqNr[0] + pos, &pEnd, 10);
+-            b = a + 1;
+-            c = b + 1;
+-            lltoa(b, llasc, 10);
+-            int16_t idx_b = indexOf(m_linesWithSeqNr[1], llasc, pos - 1);
+-            while(m_linesWithSeqNr[1][idx_b - 1] == '0') {idx_b--;} // Jump at the beginning of the leading zeros, if any
+-            lltoa(c, llasc, 10);
+-            int16_t idx_c = indexOf(m_linesWithSeqNr[2], llasc, pos - 1);
+-            while(m_linesWithSeqNr[2][idx_c - 1] == '0') {idx_c--;} // Jump at the beginning of the leading zeros, if any
+-            if(idx_b > 0 && idx_c > 0 && idx_b - pos < 3 && idx_c - pos < 3) { // idx_b and idx_c must be positive and near pos
+-                MediaSeq = a;
+-                AUDIO_INFO("media sequence number: %llu", MediaSeq);
+-                break;
+-            }
+-        }
+-    }
+-    vector_clear_and_shrink(m_linesWithSeqNr);
+-    return MediaSeq;
+-}
+-
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ bool Audio::STfromEXTINF(char* str) {
+     // the result is copied in chbuf!!
+@@ -3841,7 +3655,9 @@
+         ID3ReadPtr = 0;
+         m_t0 = millis();
+         firstBytes = true;
++        x_ps_free(&ID3Buff);
+         ID3Buff = (uint8_t*)malloc(ID3BuffSize);
++        if (!ID3Buff) { stopSong(); return; }
+         m_controlCounter = 0;
+     }
+ 
+@@ -3873,6 +3689,7 @@
+             }
+             if(m_controlCounter != 100) return;
+ 
++            if (InBuff.freeSpace() < ID3BuffSize - ID3ReadPtr) return;
+             size_t ws = InBuff.writeSpace();
+             if(ws >= ID3BuffSize - ID3ReadPtr) {
+                 memcpy(InBuff.getWritePtr(), &ID3Buff[ID3ReadPtr], ID3BuffSize - ID3ReadPtr);
+@@ -3890,15 +3707,14 @@
+             firstBytes = false;
+         }
+ 
+-        size_t bytesWasWritten = 0;
+-        if(InBuff.writeSpace() >= availableBytes) {
+-        //    if(availableBytes > 1024) availableBytes = 1024; // 1K throttle
+-            bytesWasWritten = _client->read(InBuff.getWritePtr(), availableBytes);
+-        }
+-        else { bytesWasWritten = _client->read(InBuff.getWritePtr(), InBuff.writeSpace()); }
+-        InBuff.bytesWritten(bytesWasWritten);
+-
+-        byteCounter += bytesWasWritten;
++        size_t toRead = min<size_t>(availableBytes, InBuff.writeSpace());
++        if (!m_f_chunked && m_contentlength > byteCounter) {
++            toRead = min<size_t>(toRead, m_contentlength - byteCounter);
++        }
++        const int bytesWasWritten = toRead ? _client->read(InBuff.getWritePtr(), toRead) : 0;
++        if (bytesWasWritten > 0) InBuff.bytesWritten(bytesWasWritten);
++
++        if (bytesWasWritten > 0) byteCounter += bytesWasWritten;
+ 
+         if(byteCounter == m_contentlength || byteCounter == chunkSize) {
+             f_chunkFinished = true;
+--- a/src/Audio.h
++++ b/src/Audio.h
+@@ -215,7 +215,6 @@
+   const char*     parsePlaylist_ASX();
+   const char*     parsePlaylist_M3U8();
+   const char*     m3u8redirection(uint8_t* codec);
+-  uint64_t        m3u8_findMediaSeqInURL();
+   bool            STfromEXTINF(char* str);
+   void            showCodecParams();
+   int             findNextSync(uint8_t* data, size_t len);
+@@ -638,6 +637,8 @@
+     std::vector<char*>    m_playlistContent;  // m3u8 playlist buffer
+     std::vector<char*>    m_playlistURL;      // m3u8 streamURLs buffer
+     std::vector<uint32_t> m_hashQueue;
++    uint64_t m_hlsNextSequence = 0;
++    uint32_t m_hlsNextPoll = 0;
+ 
+     const size_t    m_frameSizeWav    = 4096;
+     const size_t    m_frameSizeMP3    = 1600;

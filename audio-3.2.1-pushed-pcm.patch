@@ -1,0 +1,255 @@
+--- a/src/Audio.h
++++ b/src/Audio.h
+@@ -153,7 +153,11 @@
+     bool isRunning() {return m_f_running;}
+     void loop();
+     uint32_t stopSong();
+-    void stopStation();
++    void stopStation(bool clearOutput = false);
++    bool beginPushedPcm(uint32_t sampleRate, uint8_t channels);
++    size_t pushPcm(const uint8_t* data, size_t length);
++    void finishPushedPcm();
++    bool pushedPcmDrained();
+     bool prepareStationInput(size_t bytes);
+     void forceMono(bool m);
+     void setBalance(int8_t bal = 0);
+@@ -694,6 +698,11 @@
+     uint8_t         m_M4A_chConfig = 0;             // set in read_M4A_Header
+     uint16_t        m_M4A_sampleRate = 0;           // set in read_M4A_Header
+     int16_t*        m_outBuff = NULL;               // Interleaved L/R
++    bool            m_pushedPcm = false;
++    bool            m_pushedPcmFinished = false;
++    bool            m_pushedPcmBuffering = false;
++    size_t          m_pcmWriteOffset = 0;
++    bool            m_pcmPrepared = false;
+     int16_t         m_validSamples = {0};           // #144
+     int16_t         m_curSample{0};
+     uint16_t        m_dataMode{0};                  // Statemaschine
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -2370,10 +2370,76 @@
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ // The station receiver owns network I/O. Wait for any in-flight PCM/decoder work.
+-void Audio::stopStation() {
++extern bool audio_radio_preempt_requested() __attribute__((weak));
++
++void Audio::stopStation(bool clearOutput) {
+     xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
+     stopSong();
++    if (clearOutput && I2Sstop() == ESP_OK) {
++        // Silence the complete DMA ring before restarting output at an audio-source change.
++        size_t loaded = 0;
++        do {
++            if (i2s_channel_preload_data(m_i2s_tx_handle, m_outBuff,
++                    m_outbuffSize * sizeof(int16_t), &loaded) != ESP_OK) break;
++        } while (loaded == m_outbuffSize * sizeof(int16_t));
++        i2s_channel_enable(m_i2s_tx_handle);
++    }
+     xSemaphoreGive(mutex_audioTask);
++}
++
++bool Audio::beginPushedPcm(uint32_t sampleRate, uint8_t channels) {
++    if (sampleRate < 8000 || sampleRate > 48000 || (channels != 1 && channels != 2)) return false;
++    xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
++    bool ready = !m_f_running &&
++                 (InBuff.isInitialized() || InBuff.prepare(24 * 1024));
++    if (ready) {
++        setDefaults();
++        InBuff.changeMaxBlockSize(2048);
++        setChannels(channels);
++        setSampleRate(sampleRate);
++        setBitsPerSample(16);
++        setBitrate(sampleRate * channels * 16);
++        reconfigI2S();
++        m_codec = CODEC_WAV;
++        m_streamType = ST_WEBSTREAM;
++        m_pushedPcm = true;
++        m_pushedPcmFinished = false;
++        m_pushedPcmBuffering = true;
++        m_f_stream = true;
++        m_f_running = true;
++    }
++    xSemaphoreGive(mutex_audioTask);
++    return ready;
++}
++
++size_t Audio::pushPcm(const uint8_t* data, size_t length) {
++    if (!xSemaphoreTake(mutex_audioTask, pdMS_TO_TICKS(1))) return 0;
++    size_t accepted = 0;
++    if (m_pushedPcm && m_f_running && !m_pushedPcmFinished) {
++        accepted = min(length, InBuff.freeSpace());
++        const size_t first = min(accepted, InBuff.writeSpace());
++        memcpy(InBuff.getWritePtr(), data, first);
++        InBuff.bytesWritten(first);
++        if (first < accepted) {
++            memcpy(InBuff.getWritePtr(), data + first, accepted - first);
++            InBuff.bytesWritten(accepted - first);
++        }
++    }
++    xSemaphoreGive(mutex_audioTask);
++    return accepted;
++}
++
++void Audio::finishPushedPcm() {
++    xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
++    m_pushedPcmFinished = true;
++    xSemaphoreGive(mutex_audioTask);
++}
++
++bool Audio::pushedPcmDrained() {
++    xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
++    const bool drained = !m_pushedPcm || (!m_validSamples && InBuff.bufferFilled() < size_t(2 * getChannels()));
++    xSemaphoreGive(mutex_audioTask);
++    return drained;
+ }
+ 
+ bool Audio::prepareStationInput(size_t bytes) {
+@@ -2409,6 +2475,11 @@
+         if(m_codec == CODEC_OPUS) OPUSDecoder_FreeBuffers();
+         if(m_codec == CODEC_VORBIS) VORBISDecoder_FreeBuffers();
+         m_validSamples = 0;
++        m_pcmWriteOffset = 0;
++        m_pcmPrepared = false;
++        m_pushedPcm = false;
++        m_pushedPcmFinished = false;
++        m_pushedPcmBuffering = false;
+         m_audioCurrentTime = 0;
+         m_audioFileDuration = 0;
+         m_codec = CODEC_NONE;
+@@ -2437,7 +2508,7 @@
+ void IRAM_ATTR Audio::playChunk() {
+ 
+     int32_t validSamples = 0;
+-    static uint32_t count = 0;
++
+     size_t i2s_bytesConsumed = 0;
+     int16_t* sample[2] = {0};
+     int16_t* s2;
+@@ -2445,7 +2516,7 @@
+     esp_err_t err = ESP_OK;
+     int i= 0;
+ 
+-    if(count > 0) goto i2swrite;
++    if(m_pcmPrepared) goto i2swrite;
+ 
+     if(getChannels() == 1){
+         for (int i = m_validSamples - 1; i >= 0; --i) {
+@@ -2489,21 +2560,23 @@
+         audio_process_i2s((int16_t*)m_outBuff, m_validSamples, 16, 2, &continueI2S);
+         if(!continueI2S) {
+             m_validSamples = 0;
+-            count = 0;
++            m_pcmWriteOffset = 0;
++            m_pcmPrepared = false;
+             return;
+         }
+     }
+ 
++    m_pcmPrepared = true;
+ i2swrite:
+ 
+     validSamples = m_validSamples;
+ 
+-    err = i2s_channel_write(m_i2s_tx_handle, (int16_t*)m_outBuff + count, validSamples * sampleSize, &i2s_bytesConsumed, 10);
++    err = i2s_channel_write(m_i2s_tx_handle, (int16_t*)m_outBuff + m_pcmWriteOffset, validSamples * sampleSize, &i2s_bytesConsumed, 10);
+     if( ! (err == ESP_OK || err == ESP_ERR_TIMEOUT)) goto exit;
+     m_validSamples -= i2s_bytesConsumed / sampleSize;
+-    count += i2s_bytesConsumed / 2;
++    m_pcmWriteOffset += i2s_bytesConsumed / 2;
+     if(m_validSamples < 0) { m_validSamples = 0; }
+-    if(m_validSamples == 0) { count = 0; }
++    if(m_validSamples == 0) { m_pcmWriteOffset = 0; m_pcmPrepared = false; }
+ 
+ // ---- statistics, bytes written to I2S (every 10s)
+     // static int cnt = 0;
+@@ -2528,6 +2601,7 @@
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ void Audio::loop() {
++    if (audio_radio_preempt_requested && audio_radio_preempt_requested()) return;
+     if(!m_f_running) return;
+ 
+     if(m_playlistFormat != FORMAT_M3U8) { // normal process
+@@ -2611,11 +2685,13 @@
+     if(m_playlistFormat == FORMAT_M3U8 && !psramFound()) { log_e("m3u8 playlists requires PSRAM enabled!"); }
+     vector_clear_and_shrink(m_playlistContent);
+     while(true) { // outer while
++        if (audio_radio_preempt_requested && audio_radio_preempt_requested()) return false;
+ 
+         uint32_t ctime = millis();
+         uint32_t timeout = 2000; // ms
+ 
+         while(true) { // inner while
++        if (audio_radio_preempt_requested && audio_radio_preempt_requested()) return false;
+             uint16_t pos = 0;
+             while(_client->available()) { // super inner while :-))
+                 pl[pos] = _client->read();
+@@ -3667,6 +3743,24 @@
+     if(!m_f_stream || m_f_eof || m_f_lockInBuffer || !m_f_running){return;} // guard, stream not ready or eof reached or InBuff is locked or not running
+     if(m_dataMode == AUDIO_LOCALFILE && m_resumeFilePos != -1){    return;} // guard, m_resumeFilePos is set (-1 is default)
+     if(m_validSamples) {playChunk();                               return;} // guard, play samples first
++    if (m_pushedPcm) {
++        const size_t frameBytes = 2 * getChannels();
++        const size_t filled = InBuff.bufferFilled();
++        const size_t threshold = min<size_t>(InBuff.getBufsize(), getSampleRate() * frameBytes / 25);
++        if (m_pushedPcmBuffering && !m_pushedPcmFinished && filled < threshold) return;
++        size_t bytes = min<size_t>(filled, InBuff.getMaxBlockSize());
++        bytes -= bytes % frameBytes;
++        if (!bytes) {
++            m_pushedPcmBuffering = true;
++            return;
++        }
++        m_pushedPcmBuffering = false;
++        memcpy(m_outBuff, InBuff.getReadPtr(), bytes);
++        InBuff.bytesWasRead(bytes);
++        m_validSamples = bytes / frameBytes;
++        playChunk();
++        return;
++    }
+     //--------------------------------------------------------------------------------
+     static uint8_t count = 0;
+     static size_t oldAudioDataSize = 0;
+@@ -3792,6 +3886,7 @@
+     uint8_t responseCodec = CODEC_NONE;
+ 
+     while(true) { // outer while
++        if (audio_radio_preempt_requested && audio_radio_preempt_requested()) return false;
+         uint16_t pos = 0;
+         if((millis() - ctime) > timeout) {
+             log_e("timeout");
+@@ -3799,6 +3894,7 @@
+             goto exit;
+         }
+         while(true) {
++        if (audio_radio_preempt_requested && audio_radio_preempt_requested()) return false;
+             if(!_client->available()) {
+                 if(millis() - ctime > timeout) {
+                     m_f_timeout = true;
+@@ -6477,8 +6573,24 @@
+         xSemaphoreGive(mutex_audioTask);
+         return;
+     }
+-    while(m_validSamples) {vTaskDelay(20 / portTICK_PERIOD_MS); playChunk();} // I2S buffer full
+-    playAudioData();
++    if (!m_pushedPcm && audio_radio_preempt_requested && audio_radio_preempt_requested()) {
++        xSemaphoreGive(mutex_audioTask);
++        return;
++    }
++    if (m_pushedPcm) {
++        playAudioData();
++        xSemaphoreGive(mutex_audioTask);
++        return;
++    }
++    while (m_validSamples) {
++        if (audio_radio_preempt_requested && audio_radio_preempt_requested()) {
++            xSemaphoreGive(mutex_audioTask);
++            return;
++        }
++        vTaskDelay(20 / portTICK_PERIOD_MS);
++        playChunk();
++    }
++    if (!audio_radio_preempt_requested || !audio_radio_preempt_requested()) playAudioData();
+     xSemaphoreGive(mutex_audioTask);
+ }
+ uint32_t Audio::getHighWatermark(){

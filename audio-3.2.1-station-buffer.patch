@@ -1,0 +1,111 @@
+--- a/src/Audio.h
++++ b/src/Audio.h
+@@ -90,6 +90,7 @@
+     ~AudioBuffer();                             // frees the buffer
+     size_t   init();                            // set default values
+     bool     isInitialized() { return m_f_init; };
++    bool     prepare(size_t bytes);
+     int32_t  getBufsize();
+     void     setBufsize(size_t mbs);            // default is m_buffSizePSRAM for psram, and m_buffSizeRAM without psram
+     void     changeMaxBlockSize(uint16_t mbs);  // is default 1600 for mp3 and aac, set 16384 for FLAC
+@@ -152,6 +153,8 @@
+     bool isRunning() {return m_f_running;}
+     void loop();
+     uint32_t stopSong();
++    void stopStation();
++    bool prepareStationInput(size_t bytes);
+     void forceMono(bool m);
+     void setBalance(int8_t bal = 0);
+     void setVolumeSteps(uint8_t steps);
+--- a/src/Audio.cpp
++++ b/src/Audio.cpp
+@@ -36,6 +36,13 @@
+ void AudioBuffer::setBufsize(size_t mbs) {
+     m_buffSizePSRAM = m_buffSizeRAM = m_buffSize = mbs;
+     return;
++}
++
++bool AudioBuffer::prepare(size_t bytes) {
++    if (m_f_init && m_buffSizeRAM == bytes) return true;
++    if (bytes <= m_resBuffSizeRAM || (psramFound() && bytes <= m_resBuffSizePSRAM)) return false;
++    setBufsize(bytes);
++    return init() != 0;
+ }
+ 
+ size_t AudioBuffer::init() {
+@@ -52,7 +59,13 @@
+         m_buffer = (uint8_t*)heap_caps_calloc(m_buffSizeRAM, sizeof(uint8_t), MALLOC_CAP_DEFAULT | MALLOC_CAP_INTERNAL);
+         m_buffSize = m_buffSizeRAM - m_resBuffSizeRAM;
+     }
+-    if(!m_buffer) return 0;
++    if (!m_buffer) {
++        m_f_init = false;
++        m_buffSize = 0;
++        m_readPtr = m_writePtr = m_endPtr = nullptr;
++        m_f_isEmpty = true;
++        return 0;
++    }
+     m_f_init = true;
+     resetBuffer();
+     return m_buffSize;
+@@ -2424,6 +2437,20 @@
+     return id3Size;
+ }
+ //------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++// The station receiver owns network I/O. Wait for any in-flight PCM/decoder work.
++void Audio::stopStation() {
++    xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
++    stopSong();
++    xSemaphoreGive(mutex_audioTask);
++}
++
++bool Audio::prepareStationInput(size_t bytes) {
++    xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
++    bool ready = !m_f_running && InBuff.prepare(bytes);
++    xSemaphoreGive(mutex_audioTask);
++    return ready;
++}
++
+ uint32_t Audio::stopSong() {
+     m_f_lockInBuffer = true; // wait for the decoding to finish
+         static uint8_t maxWait = 0;
+@@ -6715,7 +6742,11 @@
+     if(!m_f_stream) return;
+     if(m_codec == CODEC_NONE) return; // wait for codec is  set
+     if(m_codec == CODEC_OGG)  return; // wait for FLAC, VORBIS or OPUS
+-    xSemaphoreTake(mutex_audioTask, 0.3 * configTICK_RATE_HZ);
++    if (xSemaphoreTake(mutex_audioTask, portMAX_DELAY) != pdTRUE) return;
++    if (!m_f_running || !m_f_stream || m_codec == CODEC_NONE || m_codec == CODEC_OGG) {
++        xSemaphoreGive(mutex_audioTask);
++        return;
++    }
+     while(m_validSamples) {vTaskDelay(20 / portTICK_PERIOD_MS); playChunk();} // I2S buffer full
+     playAudioData();
+     xSemaphoreGive(mutex_audioTask);
+--- a/src/aac_decoder/libfaad/neaacdec.cpp
++++ b/src/aac_decoder/libfaad/neaacdec.cpp
+@@ -150,6 +150,24 @@
+     return ps_str;
+ }
+ //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
++extern void audio_aac_allocation_failed(const char*, unsigned, size_t) __attribute__((weak));
++
++static inline void* checkAllocation(void* ptr, size_t bytes, const char* function, unsigned line) {
++    if (!ptr && audio_aac_allocation_failed) audio_aac_allocation_failed(function, line, bytes);
++    return ptr;
++}
++
++static inline void* mallocAt(size_t bytes, const char* function, unsigned line) {
++    return checkAllocation(faad_malloc(bytes), bytes, function, line);
++}
++
++static inline void* callocAt(size_t count, size_t size, const char* function, unsigned line) {
++    return checkAllocation(faad_calloc(count, size), count * size, function, line);
++}
++
++#define faad_malloc(n) mallocAt((n), __func__, __LINE__)
++#define faad_calloc(n, size) callocAt((n), (size), __func__, __LINE__)
++
+ /* common free function */
+ template <typename freeType>
+ void faad_free(freeType** b){
